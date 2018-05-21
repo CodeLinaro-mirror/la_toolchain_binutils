@@ -60,6 +60,12 @@ def chdir(path):
     os.chdir(path)
 
 
+def install_file(src, dst):
+    """shutil.copy2 with logging."""
+    logger().info('copy %s %s', src, dst)
+    shutil.copy2(src, dst)
+
+
 def check_call(cmd, *args, **kwargs):
     """subprocess.check_call with logging."""
     logger().info('check_call %s', subprocess.list2cmdline(cmd))
@@ -73,8 +79,8 @@ def configure(arch, host, install_dir, src_dir):
     configure_host = {
         'darwin': 'x86_64-apple-darwin',
         'linux': 'x86_64-linux-gnu',
-        'win': 'i586-pc-mingw32msvc',
-        'win64': 'x86_64-pc-mingw32msvc',
+        'win': 'i686-w64-mingw32',
+        'win64': 'x86_64-w64-mingw32',
     }[host]
 
     sysroot = ndk.paths.sysroot_path(ndk.abis.arch_to_toolchain(arch))
@@ -82,21 +88,21 @@ def configure(arch, host, install_dir, src_dir):
         os.path.join(src_dir, 'configure'),
         '--target={}'.format(ndk.abis.arch_to_triple(arch)),
         '--host={}'.format(configure_host),
-        '--enable-gold=default',
         '--enable-initfini-array',
         '--enable-plugins',
+        '--enable-threads',
+        '--disable-nls',
         '--with-sysroot={}'.format(sysroot),
         '--prefix={}'.format(install_dir),
     ]
 
     if arch == 'arm64':
         configure_args.append('--enable-fix-cortex-a53-835769')
-
-    if not is_windows:
-        # Multithreaded linking is implemented with pthreads, which we
-        # historically couldn't use on Windows.
-        # TODO: Try enabling this now that we have winpthreads in mingw.
-        configure_args.append('--enable-threads')
+        configure_args.append('--enable-gold')
+    else:
+        # Gold for aarch64 currently emits broken debug info.
+        # https://issuetracker.google.com/70838247
+        configure_args.append('--enable-gold=default')
 
     env = {}
 
@@ -104,11 +110,11 @@ def configure(arch, host, install_dir, src_dir):
     if host == 'darwin':
         toolchain = ndk.paths.android_path(
             'prebuilts/gcc/darwin-x86/host/i686-apple-darwin-4.2.1')
-        toolchain_prefix = 'x86_64-linux'
+        toolchain_prefix = 'i686-apple-darwin10'
         env['MACOSX_DEPLOYMENT_TARGET'] = '10.6'
     elif host == 'linux':
         toolchain = ndk.paths.android_path(
-            'prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.11-4.8')
+            'prebuilts/gcc/linux-x86/host/x86_64-linux-glibc2.15-4.8')
         toolchain_prefix = 'x86_64-linux'
     elif is_windows:
         toolchain = ndk.paths.android_path(
@@ -121,15 +127,28 @@ def configure(arch, host, install_dir, src_dir):
 
     cc = os.path.join(toolchain, 'bin', '{}-gcc'.format(toolchain_prefix))
     cxx = os.path.join(toolchain, 'bin', '{}-g++'.format(toolchain_prefix))
-    ar = os.path.join(toolchain, 'bin', '{}-ar'.format(toolchain_prefix))
+
+    # Our darwin prebuilts are gcc *only*. No binutils.
+    if host == 'darwin':
+        ar = 'ar'
+        strip = 'strip'
+    else:
+        ar = os.path.join(toolchain, 'bin', '{}-ar'.format(toolchain_prefix))
+        strip = os.path.join(
+            toolchain, 'bin', '{}-strip'.format(toolchain_prefix))
 
     env['AR'] = ar
     env['CC'] = cc
     env['CXX'] = cxx
+    env['STRIP'] = strip
     if m32:
         env['CFLAGS'] = '-m32'
         env['CXXFLAGS'] = '-m32'
         env['LDFLAGS'] = '-m32'
+    else:
+        env['CFLAGS'] = '-m64'
+        env['CXXFLAGS'] = '-m64'
+        env['LDFLAGS'] = '-m64'
 
     env_args = ['env'] + ['='.join([k, v]) for k, v in env.items()]
     check_call(env_args + configure_args)
@@ -140,9 +159,30 @@ def build(jobs):
     check_call(['make', '-j', str(jobs)])
 
 
-def install(jobs):
+def install_winpthreads(is_windows32, install_dir):
+    """Installs the winpthreads runtime to the Windows bin directory."""
+    lib_name = 'libwinpthread-1.dll'
+    mingw_dir = ndk.paths.android_path(
+        'prebuilts/gcc/linux-x86/host/x86_64-w64-mingw32-4.8',
+        'x86_64-w64-mingw32')
+    # Yes, this indeed may be found in bin/ because the executables are the
+    # 64-bit version by default.
+    pthread_dir = 'lib32' if is_windows32 else 'bin'
+    lib_path = os.path.join(mingw_dir, pthread_dir, lib_name)
+
+    lib_install = os.path.join(install_dir, 'bin', lib_name)
+    install_file(lib_path, lib_install)
+
+
+def install(jobs, arch, host, install_dir):
     """Installs binutils."""
-    check_call(['make', 'install', '-j', str(jobs)])
+    check_call(['make', 'install-strip', '-j', str(jobs)])
+
+    if host in ('win', 'win64'):
+        arch_install_dir = os.path.join(
+            install_dir, ndk.abis.arch_to_triple(arch))
+        install_winpthreads(host == 'win', install_dir)
+        install_winpthreads(host == 'win', arch_install_dir)
 
 
 def dist(dist_dir, base_dir, package_name):
@@ -153,7 +193,7 @@ def dist(dist_dir, base_dir, package_name):
     else:
         compress_arg = '-j'
 
-    package_path = os.path.join(dist_dir, package_name + 'tar.bz2')
+    package_path = os.path.join(dist_dir, package_name + '.tar.bz2')
     cmd = [
         'tar', compress_arg, '-cf', package_path, '-C', base_dir, package_name,
     ]
@@ -219,7 +259,7 @@ def main():
 
         install_timer = ndk.timer.Timer()
         with install_timer:
-            install(args.jobs)
+            install(args.jobs, args.arch, args.host, install_dir)
     finally:
         chdir(orig_dir)
 
